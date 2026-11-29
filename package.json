@@ -1,7 +1,7 @@
 {
   "name": "dsh-daily-push",
-  "version": "0.3.0",
-  "description": "每日推送：DSH 插件雷达。GitHub 与 npm 全量对照（G / G∩N / N 角标）+ 三榜并列 + 中文搜索，可填 GitHub 令牌提高上限，每行一键复制安装命令。",
+  "version": "0.4.0",
+  "description": "每日推送：DSH 插件雷达。GitHub 与 npm 全量对照（G / G∩N / N 角标）+ 三榜并列 + 中文搜索（也能搜整个 GitHub），能看你正在做什么再推荐，可填 GitHub 令牌提高上限。",
   "license": "MIT",
   "author": "dsh-daily-push contributors",
   "type": "module",
@@ -40,7 +40,7 @@
   },
   "meta": {
     "title": "每日推送",
-    "description": "全量对照的 DSH 插件雷达：GitHub（最多 1000 条）与 npm（2500 条）按 owner/repo 归一合并，每行标 G / G∩N / N；三榜并列、中文搜索、场景分类、内置咨询与关注，可填 GitHub 令牌。"
+    "description": "全量对照的 DSH 插件雷达：GitHub（最多 1000 条）与 npm（2500 条）按 owner/repo 归一合并，每行标 G / G∩N / N；三榜并列、中文搜索（也能搜整个 GitHub）、场景分类、猜你喜欢与关注，可填 GitHub 令牌。"
   },
   "icon": "./icon.svg",
   "dsh": {

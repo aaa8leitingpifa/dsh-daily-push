@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 — 未发布
+
+搜索从「插件目录」扩到「整个 GitHub」。
+
+- **搜索框现在搜得到 GitHub 上的一切**：此前「GitHub 全站」那一栏其实带着 `topic:dsh-plugin` 过滤，只在插件里找。现在真的搜整个 GitHub——插件、软件、随便什么仓库都会回来，搜 `y2a-auto` 能搜到那个 ★5.1k 的 YouTube→AcFun 搬运工具
+- **插件和软件怎么分**：按名字和简介判断（名字里有 `dsh`，或简介写着 DeepSeek Harness）。是插件照旧给「装」按钮；不是就打个灰色 `非插件` 角标、不给安装按钮，点开直接去 GitHub
+- **多词默认 AND**：全站搜索里空格是 AND，OR 只在 AND 一条都没搜到时自动补一枪——OR 在几千万个仓库里等于没筛
+- **搜索结果合成一列**：原来左边「全量命中」、右边「GitHub 全站」分两栏，同一个仓库可能在两边各出现一次。现在一列到底——本地命中先打头一屏 15 条，GitHub 全站紧接其后，本地剩下的再往后，按 `owner/repo` 去重；行上的角标直接说来源（`G` / `G∩N` / `N` 是本地目录里的位置，`全站` 是实时搜索捞回来的，`非插件` 是不是 DSH 插件）
+- **关注项能提醒更新，还带更新日志**：「我关注的」现在记「上次已读的版本」——关注之后有新版本就在那一行挂 `↑ v1.2.3`、卡片标题写「N 个更新」，点「已读」清零；行里直接给「更新日志」（GitHub 最近 5 个 release 的正文，一个都没有就退回仓库根上的 `CHANGELOG.md`，点开才拉）。第一次关注只记基线、不报警。npm 包名也能关注：看 `latest`，带 `repository` 就顺带取 release 正文
+- **「我安装的」页签**：「我关注的」右上多了两个页签——「我关注的」和「我安装的」。后者读本机 profile 里装了什么，拿本地版本跟 npm 上的 `latest` 比，落后的行挂 `↑ 新版号`、卡片标题写「N 个有新版本」，同样能展开看更新日志、点「已读」清零；页签选在哪个记在 `localStorage`（`ddp.watchTab`），下次打开还在那一页；列表自己滚（细滚动条），装得多也不用先把卡片拖高
+- 宿主新增 `GET /api/daily-consult.watch.log`（更新日志，懒加载、30 分钟缓存）与 `POST /api/daily-consult.watch.ack`（记已读），`GET /api/daily-consult.watch` 回包多 `updates` / `unread` / `installed` / `installedUnread`
+- 宿主 `GET /api/daily-consult.search` 新增 `scope=all`（默认仍是 `plugin`，老调用不受影响），回包多一个 `scope` 字段
+
 ## 0.3.0 — 2026-11-19
 
 猜你喜欢 + 搜索框改造。

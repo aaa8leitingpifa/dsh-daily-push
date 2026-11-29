@@ -2424,7 +2424,14 @@ window.__ModuleLoader__.load({
         /* 600ms 防抖：中文输入法里每敲一个字母都会变，不留这个间隔会打出十几次请求 */
         const timer = setTimeout(() => {
           setSt((s) => Object.assign({}, s, { status: 'loading', error: null }));
-          fetch(SEARCH_URL + '?q=' + encodeURIComponent(text) + '&terms=' + encodeURIComponent(termKey))
+          fetch(
+            SEARCH_URL +
+              '?q=' +
+              encodeURIComponent(text) +
+              '&terms=' +
+              encodeURIComponent(termKey) +
+              '&scope=all',
+          )
             .then((r) => r.json())
             .then((j) => {
               if (!alive) return;
@@ -2439,11 +2446,12 @@ window.__ModuleLoader__.load({
                 });
                 return;
               }
-              /* 宿主返回的是原始 GitHub 结果，这里还要过一道"像不像插件" */
+              /* 现在搜的是整个 GitHub：插件、软件、什么仓库都会回来。
+                 不再把非插件的丢掉，只标一下——非插件的行不给「装」按钮，点开还是去 GitHub。*/
               const items = (j.items || [])
                 .map(denseRow)
                 .filter(Boolean)
-                .filter((r) => looksLikeDshPlugin(r));
+                .map((r) => Object.assign({}, r, { isPlugin: looksLikeDshPlugin(r) }));
               const payload = { items, total: j.total || items.length, rate: j.rate || null, q: j.q || '' };
               remoteSearchCache.set(cacheKey, { at: Date.now(), payload });
               setSt(Object.assign({ status: 'ready', error: null }, payload));
@@ -3273,6 +3281,28 @@ window.__ModuleLoader__.load({
       return scored.slice(0, limit || 60).map((x) => x.r);
     }
 
+    /** 搜索屏只用一列：一屏 15 条，所以本地命中先让 15 条打头，GitHub 全站紧接着，
+     *  本地剩下的再排在后面——否则一个宽词本地命中几十条，全站那几条要给点七八次「再加载」才看得到。
+     *  按 owner/repo 去重（本地优先）。每行带 srcTag（local / github），行上照旧有 G / G∩N / N 和「非插件」角标。 */
+    function searchFeed(localRows, remoteRows) {
+      const seen = new Set();
+      const out = [];
+      const take = (list, srcTag) => {
+        for (const r of list || []) {
+          if (!r) continue;
+          const k = String(allKeyOf(r) || r.fullName || r.name || '').toLowerCase();
+          if (!k || seen.has(k)) continue;
+          seen.add(k);
+          out.push(Object.assign({}, r, { srcTag }));
+        }
+      };
+      const tl = localRows || [];
+      take(tl.slice(0, A_STEP), 'local');
+      take(remoteRows, 'github');
+      take(tl.slice(A_STEP), 'local');
+      return out;
+    }
+
     function hhmm(ts) {
       const n = Number(ts) || 0;
       if (!n) return '—';
@@ -3318,6 +3348,8 @@ window.__ModuleLoader__.load({
 .dsk-sb{font-style:normal;font-size:calc(8.4px*var(--dsk-fs));font-weight:700;letter-spacing:.04em;
   padding:0 3px;margin-left:4px;border-radius:3px;border:1px solid currentColor;opacity:.5;vertical-align:1px}
 .dsk-row .t .dsk-sb{opacity:.62}
+.dsk-row .t .dsk-sb.is-soft{opacity:.34;border-style:dashed;font-weight:600}
+.dsk-row .t .dsk-sb.is-src{opacity:.5;border-style:dotted;font-weight:600;letter-spacing:.02em}
 .dsk-more{display:block;width:100%;margin:4px 0 2px;padding:3px 0;border:1px dashed rgba(128,128,128,.4);
   border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:calc(9.8px*var(--dsk-fs));
   opacity:.7;cursor:pointer}
@@ -3821,6 +3853,41 @@ window.__ModuleLoader__.load({
 
     const WATCH_URL = '/api/daily-consult.watch';
     const WATCH_EDIT_URL = '/api/daily-consult.watch.edit';
+    const WATCH_ACK_URL = '/api/daily-consult.watch.ack';
+    const WATCH_LOG_URL = '/api/daily-consult.watch.log';
+
+    /* 「我关注的 / 我安装的」两个页签，选过的记在本机，四个视图共用一个选择 */
+    const WATCH_TAB_KEY = 'ddp.watchTab';
+    let watchTab = (() => {
+      try {
+        return window.localStorage.getItem(WATCH_TAB_KEY) === 'installed' ? 'installed' : 'watch';
+      } catch (e) {
+        return 'watch';
+      }
+    })();
+    const watchTabSubs = new Set();
+    function setWatchTab(v) {
+      const next = v === 'installed' ? 'installed' : 'watch';
+      if (next === watchTab) return;
+      watchTab = next;
+      try {
+        window.localStorage.setItem(WATCH_TAB_KEY, next);
+      } catch (e) {
+        /* 存不了就这一窗里生效 */
+      }
+      watchTabSubs.forEach((fn) => fn());
+    }
+    function useWatchTab() {
+      const [, force] = useState(0);
+      useEffect(() => {
+        const fn = () => force((x) => x + 1);
+        watchTabSubs.add(fn);
+        return () => {
+          watchTabSubs.delete(fn);
+        };
+      }, []);
+      return watchTab;
+    }
 
     /** 窗口标题上的未读角标：有变化就写 (3) xxx，切到动态页就清掉。*/
     const titleBadge = {
@@ -3892,6 +3959,25 @@ window.__ModuleLoader__.load({
         '.ddp-watched-del { appearance:none; border:0; background:transparent; color:var(--ddp-dim, #9aa0a8); font-size:15px; line-height:1; cursor:pointer; padding:2px 4px; border-radius:4px; }',
         '.ddp-watched-del:hover { color:#ff8a70; background:rgba(255,120,90,.12); }',
         '.ddp-watched-empty { font-size:12px; color:var(--ddp-dim, #9aa0a8); }',
+        '.ddp-up-count { font-style:normal; font-size:11px; padding:1px 7px; border-radius:9px; background:rgba(232,178,58,.16); color:var(--ddp-accent, #e8b23a); border:1px solid rgba(232,178,58,.4); }',
+        '.ddp-up-badge { font-style:normal; font-size:10.5px; padding:0 5px; border-radius:7px; border:1px solid rgba(232,178,58,.45); color:var(--ddp-accent, #e8b23a); white-space:nowrap; }',
+        '.ddp-watched-row.is-up { box-shadow:inset 2px 0 0 rgba(232,178,58,.45); padding-left:7px; }',
+        '.ddp-up { margin-top:3px; }',
+        '.ddp-up-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }',
+        '.ddp-up-tag { font-size:11.5px; color:var(--ddp-accent, #e8b23a); }',
+        '.ddp-up-toggle, .ddp-up-ack { appearance:none; border:1px solid rgba(128,128,128,.35); background:transparent; color:var(--ddp-dim, #9aa0a8); font:inherit; font-size:11px; padding:1px 6px; border-radius:6px; cursor:pointer; }',
+        '.ddp-up-toggle:hover, .ddp-up-ack:hover { color:var(--ddp-ink, #e9eaec); border-color:rgba(128,128,128,.6); }',
+        '.ddp-up-ack { color:var(--ddp-accent, #e8b23a); border-color:rgba(232,178,58,.4); }',
+        '.ddp-up-link { font-size:11px; color:var(--ddp-dim, #9aa0a8); text-decoration:none; border-bottom:1px dotted rgba(128,128,128,.5); }',
+        '.ddp-up-note { margin:4px 0 0; padding:6px 8px; max-height:170px; overflow:auto; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:11px; line-height:1.55; color:var(--ddp-dim, #9aa0a8); background:rgba(128,128,128,.08); border:1px solid rgba(128,128,128,.18); border-radius:6px; }',
+        '.ddp-watch-changes .ddp-up-note { max-height:120px; }',
+        '.ddp-wtabbar { display:flex; align-items:center; gap:4px; padding:0 0 6px; border-bottom:1px solid rgba(128,128,128,.16); }',
+        '.ddp-wtab { appearance:none; border:0; background:transparent; color:var(--ddp-dim, #9aa0a8); font:inherit; font-size:12.5px; padding:4px 9px; border-radius:6px; cursor:pointer; display:inline-flex; align-items:center; gap:5px; }',
+        '.ddp-wtab:hover { color:var(--ddp-ink, #e9eaec); background:rgba(128,128,128,.1); }',
+        '.ddp-wtab.is-on { color:var(--ddp-ink, #e9eaec); background:rgba(128,128,128,.16); box-shadow:inset 0 -2px 0 var(--ddp-accent, #e8b23a); }',
+        '.ddp-wtab-n { font-style:normal; font-size:10.5px; padding:0 5px; border-radius:8px; border:1px solid rgba(128,128,128,.3); color:var(--ddp-dim, #9aa0a8); }',
+        '.ddp-wtab-up { font-style:normal; font-size:10.5px; padding:0 5px; border-radius:8px; background:rgba(232,178,58,.16); border:1px solid rgba(232,178,58,.4); color:var(--ddp-accent, #e8b23a); }',
+        '.ddp-wtab-hint { margin-left:auto; font-size:11.5px; color:var(--ddp-dim, #9aa0a8); }',
       ].join('\n');
       const el = document.createElement('style');
       el.id = 'ddp-css-watch';
@@ -3900,7 +3986,19 @@ window.__ModuleLoader__.load({
     }
 
     function useWatch() {
-      const [state, setState] = useState({ loading: false, items: [], watched: [], changes: [], checkedAt: 0, error: null, loaded: false, rateLimited: false });
+      const [state, setState] = useState({
+        loading: false,
+        items: [],
+        watched: [],
+        changes: [],
+        updates: [],
+        unread: 0,
+        installed: { items: [], total: 0, outdated: 0, unread: 0 },
+        checkedAt: 0,
+        error: null,
+        loaded: false,
+        rateLimited: false,
+      });
       const load = useCallback(async (ack) => {
         setState((s0) => Object.assign({}, s0, { loading: true }));
         try {
@@ -3909,9 +4007,11 @@ window.__ModuleLoader__.load({
           const data = await res.json();
           if (!data || data.ok === false) throw new Error((data && data.error) || '返回异常');
           const changes = data.changes || [];
-          setState({ loading: false, items: data.items || [], watched: data.watched || [], changes, checkedAt: data.checkedAt || 0, error: null, loaded: true, rateLimited: !!data.rateLimited });
+          const updates = data.updates || [];
+          const installed = data.installed && Array.isArray(data.installed.items) ? data.installed : { items: data.items || [], total: (data.items || []).length, outdated: 0, unread: 0 };
+          setState({ loading: false, items: data.items || [], watched: data.watched || [], changes, updates, unread: data.unread || updates.length, installed, checkedAt: data.checkedAt || 0, error: null, loaded: true, rateLimited: !!data.rateLimited });
           titleBadge.watch();
-          titleBadge.set(ack ? 0 : changes.length);
+          titleBadge.set(ack ? 0 : changes.length + updates.length + (installed.unread || 0));
         } catch (err) {
           setState((s0) => Object.assign({}, s0, { loading: false, error: String((err && err.message) || err), loaded: true }));
         }
@@ -3933,12 +4033,39 @@ window.__ModuleLoader__.load({
           setState((s0) => Object.assign({}, s0, { error: '关注操作失败：' + String((err && err.message) || err) }));
         }
       }, [load]);
+      /** 把某条关注项的当前版本标成已读：只写一条基线，不重新拉一遍。*/
+      const ackUpdate = useCallback(async (key, tag) => {
+        try {
+          const res = await fetch(WATCH_ACK_URL, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ key, tag }),
+          });
+          const data = await res.json();
+          if (!data || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+          setState((s0) => {
+            const updates = (s0.updates || []).filter((u) => u.key !== key);
+            /* 同一个 key 可能既在关注里又在已装里：两边一起记成已读 */
+            const old = s0.installed || { items: [], total: 0, outdated: 0, unread: 0 };
+            const items = (old.items || []).map((it) => (it.key === key ? Object.assign({}, it, { ackedTag: tag, unread: false }) : it));
+            const installed = Object.assign({}, old, { items, unread: items.filter((it) => it.unread).length });
+            titleBadge.set((s0.changes || []).length + updates.length + installed.unread);
+            return Object.assign({}, s0, { updates, installed, unread: updates.length });
+          });
+        } catch (err) {
+          setState((s0) => Object.assign({}, s0, { error: '已读没记上：' + String((err && err.message) || err) }));
+        }
+      }, []);
       return {
         loading: state.loading,
         items: state.items,
         watched: state.watched,
         edit,
         changes: state.changes,
+        updates: state.updates,
+        unread: state.unread,
+        installed: state.installed,
+        ackUpdate,
         checkedAt: state.checkedAt,
         error: state.error,
         rateLimited: state.rateLimited,
@@ -3947,6 +4074,52 @@ window.__ModuleLoader__.load({
       };
     }
 
+
+    /** 一条更新日志：有 release 正文就直接画，没有就点「更新日志」再去拉（懒加载）。*/
+    function UpdateNotes(props) {
+      const up = props.up || {};
+      const [open, setOpen] = useState(false);
+      const [log, setLog] = useState(null);
+      const toggle = () => {
+        const next = !open;
+        setOpen(next);
+        if (!next || log || up.notes) return;
+        setLog({ loading: true });
+        const qs = up.repo ? '?repo=' + encodeURIComponent(up.repo) : '?pkg=' + encodeURIComponent(up.npm || '');
+        fetch(WATCH_LOG_URL + qs, { headers: { accept: 'application/json' }, cache: 'no-store' })
+          .then((res) => res.json())
+          .then((j) => {
+            const first = j && j.ok && j.notes && j.notes[0] ? j.notes[0].notes : '';
+            const text = first || (j && j.text) || '';
+            setLog({ loading: false, text, error: j && j.ok === false ? j.error || '' : '' });
+          })
+          .catch((err) => setLog({ loading: false, error: String((err && err.message) || err) }));
+      };
+      const body = up.notes || (log && log.text) || '';
+      return h(
+        'div',
+        { className: 'ddp-up' },
+        h(
+          'div',
+          { className: 'ddp-up-head' },
+          h('span', { className: 'ddp-up-tag' }, '新版本 ' + (up.tag || '?') + (up.prev ? '（上一个是 ' + up.prev + '）' : '')),
+          h('button', { className: 'ddp-up-toggle', onClick: toggle }, open ? '收起日志' : '更新日志'),
+          up.url ? h('a', { className: 'ddp-up-link', href: up.url, target: '_blank', rel: 'noreferrer' }, '去看') : null,
+        ),
+        open
+          ? h(
+              'pre',
+              { className: 'ddp-up-note' },
+              log && log.loading
+                ? '正在取更新日志…'
+                : body ||
+                  (log && log.error
+                    ? '取不到更新日志（' + log.error + '）'
+                    : '这个仓库没有写更新日志。'),
+            )
+          : null,
+      );
+    }
 
     /** 我关注的仓库（插件 / skill / 软件 / 普通项目都能盯）。*/
     function WatchList(props) {
@@ -3962,6 +4135,8 @@ window.__ModuleLoader__.load({
         const dd = daysBetween(iso);
         return Number.isFinite(dd) ? (dd < 1 ? '今天' : Math.round(dd) + ' 天前') : '';
       };
+      const ups = {};
+      for (const u of w.updates || []) ups[u.key] = u;
       return h(
         'div',
         { className: 'ddp-watched' },
@@ -3969,7 +4144,8 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'ddp-watched-head' },
           h('b', null, '我关注的'),
-          h('span', { className: 'ddp-watched-sub' }, '贴 owner/repo 或 GitHub 链接，插件、skill、软件都能跟'),
+          w.unread ? h('i', { className: 'ddp-up-count' }, w.unread + ' 个更新') : null,
+          h('span', { className: 'ddp-watched-sub' }, '贴 owner/repo、GitHub 链接或 npm 包名；有新版本会标出来'),
         ),
         h(
           'div',
@@ -3977,7 +4153,7 @@ window.__ModuleLoader__.load({
           h('input', {
             className: 'ddp-watched-input',
             value: text,
-            placeholder: '例如 Ryder191/haloflux 或 https://github.com/Ryder191/haloflux',
+            placeholder: '例如 Ryder191/haloflux，或 npm 包名 dsh-go',
             onChange: (e) => setText(e.target.value),
             onKeyDown: (e) => { if (e.key === 'Enter') add(); },
           }),
@@ -3987,10 +4163,12 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               { className: 'ddp-watched-list' },
-              w.watched.map((it) =>
-                h(
+              w.watched.map(function (it) {
+                const label = it.repo || it.npm || '';
+                const up = ups[it.wkey] || null;
+                return h(
                   'div',
-                  { className: 'ddp-watched-row', key: it.repo },
+                  { className: 'ddp-watched-row' + (up ? ' is-up' : ''), key: it.wkey || label },
                   h('span', { className: 'ddp-kind' }, it.kind),
                   h(
                     'div',
@@ -3998,24 +4176,121 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { className: 'ddp-watch-name' },
-                      it.htmlUrl ? h('a', { href: it.htmlUrl, target: '_blank', rel: 'noreferrer' }, it.repo) : h('span', null, it.repo),
+                      it.htmlUrl ? h('a', { href: it.htmlUrl, target: '_blank', rel: 'noreferrer' }, label) : h('span', null, label),
                       it.tag ? h('em', { className: 'ddp-watch-repo' }, it.tag) : null,
+                      up ? h('i', { className: 'ddp-up-badge', title: '关注之后有新版本 ' + up.tag }, '↑ ' + up.tag) : null,
                     ),
                     it.desc ? h('div', { className: 'ddp-watch-desc' }, it.desc) : null,
+                    up ? h(UpdateNotes, { up: up }) : null,
                   ),
                   h(
                     'div',
                     { className: 'ddp-watch-side' },
+                    up ? h('button', { className: 'ddp-up-ack', title: '标记为已读（看过就不再提醒）', onClick: () => w.ackUpdate(up.key, up.tag) }, '已读') : null,
                     it.stars != null ? h('span', { className: 'ddp-watch-star' }, '★' + fmtStars(it.stars)) : null,
                     it.pushedAt ? h('span', null, ago(it.pushedAt)) : null,
                     it.missing ? h('span', { className: 'ddp-tag ddp-tag-warn' }, '查不到') : null,
                     it.archived ? h('span', { className: 'ddp-tag ddp-tag-warn' }, '已归档') : null,
-                    h('button', { className: 'ddp-watched-del', title: '不关注了', onClick: () => w.edit('remove', it.repo) }, '×'),
+                    h('button', { className: 'ddp-watched-del', title: '不关注了', onClick: () => w.edit('remove', label) }, '×'),
                   ),
-                ),
-              ),
+                );
+              }),
             )
-          : h('div', { className: 'ddp-watched-empty' }, '还没有关注任何仓库。'),
+          : h('div', { className: 'ddp-watched-empty' }, '还没有关注任何仓库或 npm 包。'),
+      );
+    }
+
+    /** 我安装的：版本落后于 npm 最新版就标出来，更新日志跟关注项同一套（点开才拉）。*/
+    function InstalledList(props) {
+      const w = props.w;
+      const inst = w.installed || { items: [], total: 0, outdated: 0, unread: 0 };
+      const rows = inst.items || [];
+      const ago = (iso) => {
+        const dd = daysBetween(iso);
+        return Number.isFinite(dd) ? (dd < 1 ? '今天' : Math.round(dd) + ' 天前') : '';
+      };
+      const upOf = (it) => ({
+        key: it.key,
+        tag: it.tag || (it.latest ? 'v' + it.latest : ''),
+        prev: it.version,
+        repo: it.repo || '',
+        npm: it.name,
+        notes: it.notes || '',
+        url: it.releaseUrl || it.htmlUrl || '',
+        title: it.releaseName || '',
+      });
+      return h(
+        'div',
+        { className: 'ddp-watched' },
+        h(
+          'div',
+          { className: 'ddp-watched-head' },
+          h('b', null, '我安装的'),
+          inst.outdated ? h('i', { className: 'ddp-up-count' }, inst.outdated + ' 个有新版本') : null,
+          h('span', { className: 'ddp-watched-sub' }, '本机 profile 里的插件 · 比 npm 上的 latest'),
+        ),
+        rows.length
+          ? h(
+              'div',
+              { className: 'ddp-watched-list' },
+              rows.map(function (it) {
+                const up = it.hasUpdate ? upOf(it) : null;
+                return h(
+                  'div',
+                  { className: 'ddp-watched-row' + (up ? ' is-up' : ''), key: it.key || it.name },
+                  h('span', { className: 'ddp-kind' }, '插件'),
+                  h(
+                    'div',
+                    { className: 'ddp-watched-main' },
+                    h(
+                      'div',
+                      { className: 'ddp-watch-name' },
+                      it.htmlUrl ? h('a', { href: it.htmlUrl, target: '_blank', rel: 'noreferrer' }, it.name) : h('span', null, it.name),
+                      it.hasUpdate ? h('i', { className: 'ddp-up-badge', title: 'npm 上已经是 ' + it.latest }, '↑ ' + it.latest) : null,
+                    ),
+                    it.desc ? h('div', { className: 'ddp-watch-desc' }, it.desc) : null,
+                    up ? h(UpdateNotes, { up: up }) : null,
+                  ),
+                  h(
+                    'div',
+                    { className: 'ddp-watch-side' },
+                    up && it.unread ? h('button', { className: 'ddp-up-ack', title: '看过就不再提醒', onClick: () => w.ackUpdate(it.key, up.tag) }, '已读') : null,
+                    h('span', { className: 'ddp-watch-ver' }, it.version, it.hasUpdate ? h('i', null, ' → ' + it.latest) : null),
+                    it.stars != null ? h('span', { className: 'ddp-watch-star' }, '★' + fmtStars(it.stars)) : null,
+                    it.pushedAt ? h('span', null, ago(it.pushedAt)) : null,
+                    it.archived ? h('span', { className: 'ddp-tag ddp-tag-warn' }, '已归档') : null,
+                    it.missing ? h('span', { className: 'ddp-tag ddp-tag-warn' }, '查不到') : null,
+                  ),
+                );
+              }),
+            )
+          : h('div', { className: 'ddp-watched-empty' }, '没读到已装插件（看 profile 目录里有没有 dsh-* 包）。'),
+      );
+    }
+
+    /** 卡片里的两个页签：我关注的 / 我安装的 */
+    function WatchTabs(props) {
+      const w = props.w;
+      const tab = useWatchTab();
+      const inst = w.installed || { total: 0, unread: 0 };
+      const btn = (id, label, n, ups) =>
+        h(
+          'button',
+          { className: 'ddp-wtab' + (tab === id ? ' is-on' : ''), onClick: () => setWatchTab(id), key: id },
+          label,
+          n ? h('i', { className: 'ddp-wtab-n' }, String(n)) : null,
+          ups ? h('i', { className: 'ddp-wtab-up', title: ups + ' 个更新没看' }, String(ups)) : null,
+        );
+      return h(
+        'div',
+        { className: 'ddp-wtabs' },
+        h(
+          'div',
+          { className: 'ddp-wtabbar' },
+          btn('watch', '我关注的', (w.watched || []).length, w.unread || 0),
+          btn('installed', '我安装的', inst.total || 0, inst.unread || 0),
+        ),
+        tab === 'installed' ? h(InstalledList, { w: w }) : h(WatchList, { w: w }),
       );
     }
 
@@ -4055,6 +4330,11 @@ window.__ModuleLoader__.load({
       }, []);
       return watchH;
     }
+    /** 卡片没被拖过高度时的默认高度：按窗口高度取一半，上下封顶，保证它是个确定的像素值 */
+    function watchCapPx() {
+      const vh = (typeof window !== 'undefined' && Number(window.innerHeight)) || 800;
+      return Math.round(Math.min(Math.max(vh * 0.5, 260), 620));
+    }
     /** 拖动时的高度：不少于 112，不多于「栏高 − 140」，给上面那块留口气 */
     function clampWatchH(h, colH) {
       const max = Math.max(WATCH_MIN_H, Math.round((Number(colH) || 600) - 140));
@@ -4081,12 +4361,15 @@ window.__ModuleLoader__.load({
         window.addEventListener('mousemove', move);
         window.addEventListener('mouseup', up);
       };
+      /* 高度必须落成「一个像素数」：父级高度只要不是确定值，max-height:66% 就等于没写，
+         卡片会跟着内容一直长到窗口外，里面的列表也就永远滚不起来。按窗口高度封顶最稳。 */
+      const boxH = height || watchCapPx();
       return h(
         'div',
         {
           className: 'dsk-watch' + (height ? ' is-sized' : ''),
           ref: ref,
-          style: height ? { height: height + 'px', flex: '0 0 auto', maxHeight: '82%' } : undefined,
+          style: { height: boxH + 'px', flex: '0 0 auto', maxHeight: height ? '82%' : '100%' },
         },
         h('div', {
           className: 'dsk-grip',
@@ -4094,11 +4377,17 @@ window.__ModuleLoader__.load({
           onMouseDown: onDown,
           onDoubleClick: () => setWatchH(0, true),
         }),
-        h(WatchList, { w: props.w }),
+        h(WatchTabs, { w: props.w }),
       );
     }
     function WatchPanel(props) {
       const w = props.w;
+      /* 整页的「插件动态」：不给一个像素级的上限，父级高度一旦不是确定值，卡片就会跟着
+         内容一直长、被窗口裁掉，滚轮也就无处可滚。这里按实际可用高度封顶，滚动交给卡片自己。 */
+      const boxCap = (() => {
+        const vh = (typeof window !== 'undefined' && Number(window.innerHeight)) || 800;
+        return Math.max(240, Math.round(vh - 140));
+      })();
       const ago = (iso) => {
         const dd = daysBetween(iso);
         if (!Number.isFinite(dd)) return '';
@@ -4107,20 +4396,42 @@ window.__ModuleLoader__.load({
       const stamp = w.checkedAt ? new Date(w.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '—';
       return h(
         'div',
-        { className: 'ddp-watch' },
+        { className: 'ddp-watch', style: { maxHeight: boxCap + 'px', overflow: 'auto' } },
         h(
           'div',
           { className: 'ddp-watch-head' },
           h(
             'span',
             null,
-            w.loading ? '正在检查已装插件…' : '跟踪 ' + w.items.length + ' 个插件 · 检查于 ' + stamp + ' · 有变化才提醒',
+            w.loading
+              ? '正在检查已装插件…'
+              : '关注 ' + w.watched.length + ' 个 · 已装 ' + ((w.installed && w.installed.total) || 0) + ' 个 · 检查于 ' + stamp + ' · 有变化才提醒',
             w.rateLimited ? h('i', { className: 'ddp-watch-warn' }, ' · GitHub 限流，仓库活动稍后再查') : null,
           ),
           h('button', { className: 'ddp-tool', onClick: w.reload, disabled: w.loading }, w.loading ? '检查中' : '重新检查'),
         ),
         w.error ? h('div', { className: 'ddp-fail' }, '检查失败：' + w.error) : null,
-        h(WatchList, { w: w }),
+        h(WatchTabs, { w: w }),
+        w.updates.length
+          ? h(
+              'div',
+              { className: 'ddp-watch-changes' },
+              w.updates.slice(0, 6).map(function (u, i) {
+                return h(
+                  'div',
+                  { className: 'ddp-watch-change', key: u.key || i },
+                  h(
+                    'div',
+                    { className: 'ddp-wc-head' },
+                    h('b', null, u.repo || u.npm),
+                    h('span', { className: 'ddp-tag' }, u.kind || '关注'),
+                    h('button', { className: 'ddp-up-ack', onClick: () => w.ackUpdate(u.key, u.tag) }, '已读'),
+                  ),
+                  h(UpdateNotes, { up: u }),
+                );
+              }),
+            )
+          : null,
         w.changes.length
           ? h(
               'div',
@@ -4143,37 +4454,6 @@ window.__ModuleLoader__.load({
               }),
             )
           : null,
-        h(
-          'div',
-          { className: 'ddp-watch-list' },
-          w.items.map((it) =>
-            h(
-              'div',
-              { className: 'ddp-watch-row', key: it.name },
-              h(
-                'div',
-                { className: 'ddp-watch-main' },
-                h(
-                  'div',
-                  { className: 'ddp-watch-name' },
-                  zhLabel(it.name) ? h('span', { className: 'ddp-watch-zh' }, zhLabel(it.name)) : null,
-                  it.htmlUrl
-                    ? h('a', { href: it.htmlUrl, target: '_blank', rel: 'noreferrer', className: 'ddp-watch-pkg' }, zhLabel(it.name) ? shortPkg(it.name) : it.name)
-                    : h('span', { className: 'ddp-watch-pkg' }, zhLabel(it.name) ? shortPkg(it.name) : it.name),
-                ),
-                h('div', { className: 'ddp-watch-desc' }, it.desc || '—'),
-              ),
-              h(
-                'div',
-                { className: 'ddp-watch-side' },
-                h('span', { className: 'ddp-watch-ver' }, it.version, it.latest && versionCmpLocal(it.latest, it.version) > 0 ? h('i', null, ' → ' + it.latest) : null),
-                it.stars != null ? h('span', { className: 'ddp-watch-star' }, '★' + fmtStars(it.stars)) : null,
-                it.pushedAt ? h('span', { className: 'ddp-watch-ago' }, ago(it.pushedAt)) : null,
-                it.archived ? h('span', { className: 'ddp-tag ddp-tag-warn' }, '已归档') : null,
-              ),
-            ),
-          ),
-        ),
       );
     }
 
@@ -5497,8 +5777,9 @@ window.__ModuleLoader__.load({
 .dsk-off a{display:flex;align-items:baseline;gap:5px;text-decoration:none;color:inherit;white-space:nowrap}
 .dsk-off a b{font-size:calc(11.2px*var(--dsk-fs));font-weight:600}
 .dsk-off a i{font-style:normal;font-size:calc(9.8px*var(--dsk-fs));color:var(--dsk-dim)}
-.dsk-main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr 1fr 1.02fr;gap:6px}
-.dsk-main-search{grid-template-columns:1.3fr 1fr 1.02fr}
+.dsk-main{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr 1fr 1.02fr;grid-template-rows:minmax(0,1fr);gap:6px}
+/* 搜索屏把「本地命中」和「GitHub 全站」合成一列，所以这里是两栏：结果 + 侧栏（原先是三栏） */
+.dsk-main-search{grid-template-columns:2.3fr 1.02fr}
 .dsk-col{display:flex;flex-direction:column;min-height:0;background:var(--dsk-card);
   border:1px solid var(--dsk-line);border-radius:8px;overflow:hidden}
 .dsk-ch{display:flex;align-items:baseline;gap:6px;padding:4px 9px 3px;flex:0 0 auto;
@@ -5540,14 +5821,28 @@ window.__ModuleLoader__.load({
 .dsk-grip::after{content:'';width:28px;height:2px;border-radius:2px;background:currentColor;opacity:.16}
 .dsk-grip:hover::after{opacity:.45}
 .dsk-watch.is-sized .dsk-grip::after{opacity:.4}
+.dsk-wtabs{display:flex;flex-direction:column;min-height:0;flex:1 1 auto}
+.dsk-wtabs>.ddp-watched{flex:1 1 auto;min-height:0}
+.dsk-watch .ddp-wtabbar{flex:0 0 auto;padding:4px 8px 5px}
 .dsk-watch .ddp-watched{padding:0;display:flex;flex-direction:column;min-height:0;flex:1}
 .dsk-watch .ddp-watched-head{padding:4px 9px 2px;border-bottom:1px solid var(--dsk-line)}
 .dsk-watch .ddp-watched-head span{display:none}
 .dsk-watch .ddp-watched-add{padding:4px 8px;gap:5px;display:flex}
 .dsk-watch .ddp-watched-input{font-size:calc(10.2px*var(--dsk-fs));padding:2px 6px}
-.dsk-watch .ddp-watched-list{overflow:auto;flex:1 1 auto;min-height:0}
+.dsk-watch .ddp-watched-list{overflow:auto;overscroll-behavior:contain;flex:1 1 auto;min-height:0;scrollbar-width:thin}
+/* 卡片高度算不出来时（父级高度不确定）兜个底：没手动拖过高度就按视口封顶，保证总能滚 */
+.dsk-watch:not(.is-sized) .ddp-watched-list{max-height:min(52vh,520px)}
+.dsk-watch .ddp-watched-list::-webkit-scrollbar{width:8px}
+.dsk-watch .ddp-watched-list::-webkit-scrollbar-thumb{background:rgba(128,128,128,.35);border-radius:4px}
+.dsk-watch .ddp-watched-list::-webkit-scrollbar-thumb:hover{background:rgba(128,128,128,.55)}
+.dsk-watch .ddp-watched-list::-webkit-scrollbar-track{background:transparent}
 .dsk-watch .ddp-watched-row{padding:3px 9px}
 .dsk-watch .ddp-watch-desc{display:none}
+/* 「插件动态 / 我关注的」整页视图（tab==='watch'）：整张卡就是滚动区，别让它顶着窗口长 */
+.dsk>.ddp-watch,.ddp-frame>.ddp-watch{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.dsk>.ddp-watch::-webkit-scrollbar,.ddp-frame>.ddp-watch::-webkit-scrollbar{width:8px}
+.dsk>.ddp-watch::-webkit-scrollbar-thumb,.ddp-frame>.ddp-watch::-webkit-scrollbar-thumb{background:rgba(128,128,128,.35);border-radius:4px}
+.dsk>.ddp-watch::-webkit-scrollbar-track,.ddp-frame>.ddp-watch::-webkit-scrollbar-track{background:transparent}
 .dsk-bottom{flex:0 0 auto;display:flex;gap:8px;min-height:0}
 .dsk-oth{flex:1 1 auto;min-width:0;height:246px;display:flex;flex-direction:column;background:var(--dsk-card);
   border:1px solid rgba(181,140,240,.24);border-radius:8px;overflow:hidden}
@@ -5590,6 +5885,25 @@ window.__ModuleLoader__.load({
       const linkN = npmPageOf(p);
       const viaNpm = props.via === 'npm' || p.badge === 'N' || (p.source === 'npm' && !p.badge);
       const href = (viaNpm ? linkN || linkG : linkG || linkN) || p.url || undefined;
+      /* 搜全站搜出来的软件不一定有 npm 包，别给一个复制了也装不上的按钮 */
+      const installBtn =
+        p.isPlugin === false
+          ? null
+          : h(
+              'button',
+              {
+                className: 'dsk-cp' + (copied ? ' on' : ''),
+                title: copied ? '已复制：' + cmd : '复制安装命令：' + cmd,
+                onClick: (e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  copyText(cmd);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1200);
+                },
+              },
+              copied ? '✓' : '装',
+            );
       return h(
         'a',
         { className: 'dsk-row', href, target: '_blank', rel: 'noreferrer', title: desc || p.fullName },
@@ -5614,6 +5928,26 @@ window.__ModuleLoader__.load({
                           : '两边都有：元数据取 GitHub，装的时候用 npm 包名',
                   },
                   p.badge,
+                )
+              : null,
+            p.isPlugin === false
+              ? h(
+                  'i',
+                  {
+                    className: 'dsk-sb is-soft',
+                    title: '不是 DSH 插件：不进插件目录，也没有 npm 包可装，点开去 GitHub 看',
+                  },
+                  '非插件',
+                )
+              : null,
+            p.srcTag === 'github'
+              ? h(
+                  'i',
+                  {
+                    className: 'dsk-sb is-src',
+                    title: '来源：GitHub 全站实时搜索（本地插件目录里没有它）',
+                  },
+                  '全站',
                 )
               : null,
             badge === 'hot' ? h('i', { className: 'dsk-b dsk-b-hot', title: denseBadgeTitle(p) }, '热门') : null,
@@ -5666,21 +6000,7 @@ window.__ModuleLoader__.load({
           'span',
           { className: 'v' },
           props.metric,
-          h(
-            'button',
-            {
-              className: 'dsk-cp' + (copied ? ' on' : ''),
-              title: copied ? '已复制：' + cmd : '复制安装命令：' + cmd,
-              onClick: (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                copyText(cmd);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1200);
-              },
-            },
-            copied ? '✓' : '装',
-          ),
+          installBtn,
           h(
             'button',
             {
@@ -5904,6 +6224,10 @@ window.__ModuleLoader__.load({
       const rs = useRemoteSearch(sq, v.scene);
       /* 远端搜索结果里也可能带出官方仓库，跟本地那几列一样剔掉 */
       const rsRows = useMemo(() => (rs.items || []).filter((r) => !isOfficialRow(r)), [rs.items]);
+      /* 搜索屏一列到底：本地命中在前，GitHub 全站补在后，同一个仓库只留一条 */
+      const searchRows = useMemo(() => searchFeed(hits, rsRows), [hits, rsRows]);
+      const searchLocalN = useMemo(() => searchRows.filter((r) => r.srcTag === 'local').length, [searchRows]);
+      const searchRemoteN = searchRows.length - searchLocalN;
       const localRows = useMemo(() => {
         const seen = {};
         const out = [];
@@ -6050,8 +6374,9 @@ window.__ModuleLoader__.load({
                 { className: 'sub' },
                 v.searching
                   ? (v.scene ? '分类「' + ((sceneById(v.scene) || {}).label || v.scene) + '」' : '搜索「' + sq.trim() + '」') +
-                    ' · 榜内 ' + (v.searchHit || 0) + ' · 全站 ' +
-                    (rs.status === 'ready' ? rsRows.length : rs.status === 'loading' ? '…' : '—')
+                    ' · 共 ' + searchRows.length + ' 条（本地 ' + searchLocalN +
+                    (rs.status === 'loading' ? ' · GitHub 搜索中…' : rs.status === 'error' ? ' · GitHub 失败' : ' · GitHub ' + searchRemoteN) +
+                    '）'
                   : '收录 ' + (v.total || '—') + ' 个旧榜单仓库 · 三榜各 15 · 官方已剔除 · ',
                 v.searching
                   ? null
@@ -6242,32 +6567,34 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dsk-main dsk-main-search' },
               h(AllCol, {
-                title: '全量命中',
-                kicker: '本地 · G ' + merged.ghTotal + ' + N ' + merged.npmTotal,
-                rows: hits,
-                hint: String(hits.length),
-                metric: (p) => (p.badge === 'N' ? npmNum(p.downloads) : '★' + fmtStars(p.stars)),
-                zh,
-                watched: watchedMap,
-                onWatch: toggleWatch,
-                empty: all.status === 'loading' ? '正在取全量…' : '全量里没有命中的，右边是 GitHub 全站的。',
-              }),
-              h(DenseCol, {
-                title: 'GitHub 全站',
+                title: '搜索结果',
                 kicker:
-                  rs.status === 'loading'
-                    ? 'searching github…'
+                  '本地 ' + searchLocalN +
+                  (rs.status === 'loading'
+                    ? ' · github 搜索中…'
                     : rs.status === 'error'
-                      ? 'failed'
-                      : 'github · topic:dsh-plugin',
-                rows: rsRows,
-                hint: String(rsRows.length),
-                metric: (p) => '★' + fmtStars(p.stars),
+                      ? ' · github 失败'
+                      : ' · GitHub ' + searchRemoteN),
+                rows: searchRows,
+                hint: String(searchRows.length),
+                metric: (p) => (p.badge === 'N' ? npmNum(p.downloads) : p.stars == null ? '—' : '★' + fmtStars(p.stars)),
                 zh,
                 watched: watchedMap,
                 onWatch: toggleWatch,
-                empty: remoteEmptyText(rs),
+                empty:
+                  rs.status === 'loading' || (all.status === 'loading' && !hits.length)
+                    ? '正在搜…'
+                    : remoteEmptyText(rs),
               }),
+              /* 被限流时别只让人等：一键把 ⚙ 里的令牌框打开 */
+              rs.status === 'error' && rs.error === 'rate_limited'
+                ? h(
+                    'div',
+                    { className: 'dsk-askhint', style: { gridColumn: '1 / -1' } },
+                    '未登录时 GitHub 搜索只有 10 次/分——填个令牌是 30 次/分，全量也能从 660 条翻到 1000 条。',
+                    h('button', { onClick: () => setShowPrefs(true) }, '去填令牌'),
+                  )
+                : null,
               h(
                 'div',
                 { className: 'dsk-side' },
@@ -6417,7 +6744,7 @@ window.__ModuleLoader__.load({
           { className: 'dsk-foot' },
           v.searching
             ? [
-                h('span', { key: 'a' }, 'GitHub 全站 · topic:dsh-plugin · 已滤非插件'),
+                h('span', { key: 'a' }, '本地命中在前 · GitHub 全站补在后（插件和软件都搜）· 角标是来源'),
                 h(
                   'span',
                   { key: 'b' },
@@ -6472,7 +6799,7 @@ window.__ModuleLoader__.load({
       );
 
     return {
-      __test: { zhIntro, cleanText, FramePanel, FrameB, WireBand, LeadBlock, ListBlock, AskPanel, WatchPanel, WatchList, useDailyData, buildConsultQuestion, scoreRepo, W_STAR, W_ACT, W_NEW, DensePanel, DenseCol, DenseRowView, denseRow, looksLikeDshPlugin, LEXICON, expandWeighted, searchTerms, matchScore, applySearch, SearchBar, setSearchQuery, getSearchQuery: () => searchQuery, SCENE_PRIMARY, sceneById, sceneTerms, setScene, getScene: () => sceneId, useRemoteSearch, englishTerms, remoteEmptyText, npmBuckets, npmFilter, npmNum, setSource, useSource, useNpmSource, getSource: () => srcMode, installCmd, trimRegistry, intersectBuckets, repoKeyOf, nextSource, useGhTop, GH_TOP_URL, useAllData, useAllDl, mergeAll, allHits, allKeyOf, allStamp, hhmm, agoHours, AllCol, TokenBox, ALL_URL, ALL_DL_URL, TOKEN_URL, A_STEP, pageOf, suggestPool, matchNeeds, useSuggest, useSessions, SuggestPanel, SuggestRow, ScanBox, SUGGEST_URL, SESSIONS_URL, SCAN_URL, readPick, writePick, readDismiss, writeDismiss, ConsultPage, setConsult, useConsult, getConsult: () => ({ open: consultOpen, seed: consultSeed }), looksLikeQuestion, CONSULT_QUICK, isOfficialRow, npmPageOf, ghPageOf, WatchCard, setWatchH, getWatchH: () => watchH, clampWatchH, WATCH_MIN_H },
+      __test: { zhIntro, cleanText, FramePanel, FrameB, WireBand, LeadBlock, ListBlock, AskPanel, WatchPanel, WatchList, UpdateNotes, useDailyData, buildConsultQuestion, scoreRepo, W_STAR, W_ACT, W_NEW, DensePanel, DenseCol, DenseRowView, denseRow, looksLikeDshPlugin, LEXICON, expandWeighted, searchTerms, matchScore, applySearch, SearchBar, setSearchQuery, getSearchQuery: () => searchQuery, SCENE_PRIMARY, sceneById, sceneTerms, setScene, getScene: () => sceneId, useRemoteSearch, englishTerms, remoteEmptyText, npmBuckets, npmFilter, npmNum, setSource, useSource, useNpmSource, getSource: () => srcMode, installCmd, trimRegistry, intersectBuckets, repoKeyOf, nextSource, useGhTop, GH_TOP_URL, useAllData, useAllDl, mergeAll, allHits, allKeyOf, allStamp, hhmm, agoHours, AllCol, TokenBox, ALL_URL, ALL_DL_URL, TOKEN_URL, A_STEP, pageOf, suggestPool, matchNeeds, searchFeed, useSuggest, useSessions, SuggestPanel, SuggestRow, ScanBox, SUGGEST_URL, SESSIONS_URL, SCAN_URL, readPick, writePick, readDismiss, writeDismiss, ConsultPage, setConsult, useConsult, getConsult: () => ({ open: consultOpen, seed: consultSeed }), looksLikeQuestion, CONSULT_QUICK, isOfficialRow, npmPageOf, ghPageOf, WatchCard, setWatchH, getWatchH: () => watchH, clampWatchH, WATCH_MIN_H, InstalledList, WatchTabs, setWatchTab, useWatchTab, getWatchTab: () => watchTab, WATCH_TAB_KEY },
       inject: ['slots'],
       apply(ctx) {
         // 1) 左侧导航栏（和「任务看板」/「任务清单」同一排）：点它切到下面的主区域面板。

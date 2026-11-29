@@ -710,7 +710,14 @@ async function handleInstalled() {
 /* ─────────────────── 插件动态：跟踪已装插件的变化 ─────────────────── */
 
 const WATCH_PATH = '/api/daily-consult.watch';
+const WATCH_EDIT_PATH = '/api/daily-consult.watch.edit';
+const WATCH_ACK_PATH = '/api/daily-consult.watch.ack';
+const WATCH_LOG_PATH = '/api/daily-consult.watch.log';
 const WATCH_TTL_MS = 30 * 60 * 1000;
+/** 一条关注项显示多少字更新日志：release 正文有时上万字，前端只画前几段。*/ 
+const WATCH_NOTES_MAX = 1200;
+const WATCH_LOG_TTL_MS = 30 * 60 * 1000;
+const watchLogCache = new Map();
 /** GitHub 仓库状态缓存更久（未登录只有 60 次/小时，省着用）。*/
 const GH_TTL_MS = 6 * 60 * 60 * 1000;
 /* 令牌：优先读用户在 ⚙ 里填的那份（宿主磁盘，前端永远拿不到原文），
@@ -787,6 +794,41 @@ function writeWatchStore(v) {
   } catch {
     /* 写不进去不影响本次返回 */
   }
+}
+
+/** release 正文可能很长（上万字），前端只画前几段：压掉多余空行再截断。*/
+function trimNotes(body, max) {
+  const t = String(body || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!t) return '';
+  const lim = max || WATCH_NOTES_MAX;
+  return t.length > lim ? t.slice(0, lim).trimEnd() + '…' : t;
+}
+
+/** 只认 owner/repo；带 GitHub 链接也行。*/
+function parseRepoRef(raw) {
+  const m = String(raw || '').trim().match(/^(?:https?:\/\/github\.com\/)?([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$/i);
+  return m ? m[1] + '/' + m[2] : null;
+}
+
+/** 关注项的稳定 key：GitHub 是 gh:owner/repo，npm 是 npm:包名。*/
+function watchKeyOf(w) {
+  if (!w) return '';
+  if (w.npm) return 'npm:' + String(w.npm).toLowerCase();
+  if (w.repo) return 'gh:' + String(w.repo).toLowerCase();
+  return '';
+}
+
+/** 关注输入框里的一句话：GitHub 路径、GitHub 链接、npm 包名、npm 链接都收。*/
+function parseWatchInput(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return null;
+  if (/^@[^/\s]+\/[\w.-]+$/.test(v)) return { npm: v };
+  const npmUrl = v.match(/^https?:\/\/(?:www\.)?npmjs\.com\/package\/(@?[^/?#\s]+(?:\/[^/?#\s]+)?)/i);
+  if (npmUrl) return { npm: decodeURIComponent(npmUrl[1]) };
+  const m = v.match(/^(?:https?:\/\/github\.com\/)?([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$/i);
+  if (m) return { repo: m[1] + '/' + m[2] };
+  if (/^[\w.-]+$/.test(v)) return { npm: v };
+  return null;
 }
 
 /** 从 package.json 的 repository / homepage 里抠 owner/repo。*/
@@ -912,6 +954,14 @@ async function probeOne(p, ghCache, note) {
   };
   const npm = await getJsonQuiet('https://registry.npmjs.org/' + encodeURIComponent(p.name).replace('%2F', '/') + '/latest');
   if (npm.ok && npm.data && npm.data.version) row.latest = String(npm.data.version);
+  /* 本地 package.json 没写 repository 的，借 npm 元数据里的仓库去取更新日志 */
+  if (!row.repo && npm.ok && npm.data) {
+    const npmRepo = repoOfMeta(npm.data);
+    if (npmRepo) {
+      row.repo = npmRepo;
+      row.htmlUrl = 'https://github.com/' + npmRepo;
+    }
+  }
   if (p.repo) {
     const cached = ghCache[p.repo];
     if (cached && Date.now() - (cached.at || 0) < GH_TTL_MS) {
@@ -934,6 +984,32 @@ async function probeOne(p, ghCache, note) {
       } else if (gh.status === 403 || gh.status === 429) {
         if (note) note.rateLimited = true;
       }
+    }
+  }
+  /* 更新日志：有仓库就顺手取最新 release 正文，跟关注项共用 rel 缓存（6 小时）*/
+  if (row.repo) {
+    const relKey = 'rel:' + row.repo;
+    const rel = ghCache[relKey];
+    if (rel && Date.now() - (rel.at || 0) < GH_TTL_MS) {
+      row.tag = rel.tag || null;
+      row.releaseName = rel.releaseName || null;
+      row.releaseUrl = rel.releaseUrl || null;
+      row.notes = rel.notes || '';
+    } else {
+      const r1 = await getJsonQuiet('https://api.github.com/repos/' + row.repo + '/releases/latest');
+      row.tag = null;
+      row.releaseName = null;
+      row.releaseUrl = null;
+      row.notes = '';
+      if (r1.ok && r1.data) {
+        row.tag = r1.data.tag_name || null;
+        row.releaseName = String(r1.data.name || '').slice(0, 120) || null;
+        row.releaseUrl = r1.data.html_url || null;
+        row.notes = trimNotes(r1.data.body);
+      } else if (r1.status === 403 || r1.status === 429) {
+        if (note) note.rateLimited = true;
+      }
+      ghCache[relKey] = { at: Date.now(), tag: row.tag, releaseName: row.releaseName, releaseUrl: row.releaseUrl, notes: row.notes };
     }
   }
   return row;
@@ -978,15 +1054,20 @@ function classifyRepo(r) {
   return '其他';
 }
 
-/** 拉一个关注仓库的现状（仓库信息 + 最新 release）。*/
-async function probeWatched(fullName, ghCache, note) {
+/** 拉一个关注项的现状：GitHub 仓库（仓库信息 + 最新 release 正文）或 npm 包（版本 + 可选 release）。*/
+async function probeWatched(item, ghCache, note) {
+  const spec = typeof item === 'string' ? { repo: item } : item || {};
+  if (spec.npm) return probeWatchedNpm(String(spec.npm), ghCache, note);
+  const fullName = String(spec.repo || '');
+  if (!fullName) return null;
   const row = {
+    wkey: 'gh:' + fullName.toLowerCase(),
     repo: fullName,
+    npm: '',
     name: fullName,
     title: fullName,
     desc: '',
     topics: [],
-    laguage: null,
     language: null,
     pushedAt: null,
     stars: null,
@@ -996,6 +1077,9 @@ async function probeWatched(fullName, ghCache, note) {
     tagsAt: null,
     htmlUrl: 'https://github.com/' + fullName,
     kind: '其他',
+    releaseName: null,
+    releaseUrl: null,
+    notes: '',
   };
   const cached = ghCache[fullName];
   let repoOk = false;
@@ -1010,6 +1094,9 @@ async function probeWatched(fullName, ghCache, note) {
     row.missing = !!cached.missing;
     row.htmlUrl = cached.htmlUrl || row.htmlUrl;
     row.tag = cached.tag || null;
+    row.releaseName = cached.releaseName || null;
+    row.releaseUrl = cached.releaseUrl || null;
+    row.notes = cached.notes || '';
     repoOk = !cached.missing;
   } else {
     const gh = await getJsonQuiet('https://api.github.com/repos/' + fullName);
@@ -1035,13 +1122,22 @@ async function probeWatched(fullName, ghCache, note) {
     if (rel && Date.now() - (rel.at || 0) < GH_TTL_MS) {
       row.tag = rel.tag;
       row.tagsAt = rel.tagsAt;
+      row.releaseName = rel.releaseName || null;
+      row.releaseUrl = rel.releaseUrl || null;
+      row.notes = rel.notes || '';
     } else {
       const r1 = await getJsonQuiet('https://api.github.com/repos/' + fullName + '/releases/latest');
       if (r1.ok && r1.data) {
         row.tag = r1.data.tag_name || null;
         row.tagsAt = r1.data.published_at || null;
+        row.releaseName = String(r1.data.name || '').slice(0, 120) || null;
+        row.releaseUrl = r1.data.html_url || null;
+        row.notes = trimNotes(r1.data.body);
       }
-      ghCache['rel:' + fullName] = { at: Date.now(), tag: row.tag, tagsAt: row.tagsAt };
+      ghCache['rel:' + fullName] = {
+        at: Date.now(), tag: row.tag, tagsAt: row.tagsAt,
+        releaseName: row.releaseName, releaseUrl: row.releaseUrl, notes: row.notes,
+      };
     }
   }
   row.kind = row.missing ? '查不到' : classifyRepo(row);
@@ -1057,11 +1153,76 @@ async function probeWatched(fullName, ghCache, note) {
   return row;
 }
 
-/** 关注列表里每条的增量变化。*/
+/** npm 包也值得关注：没有 GitHub 仓库的包只能看版本号，有仓库的顺带取 release 正文。*/
+async function probeWatchedNpm(pkg, ghCache, note) {
+  const key = 'npm:' + pkg.toLowerCase();
+  const row = {
+    wkey: key,
+    repo: '',
+    npm: pkg,
+    name: pkg,
+    title: pkg,
+    desc: '',
+    topics: [],
+    language: null,
+    version: '',
+    pushedAt: null,
+    stars: null,
+    archived: false,
+    missing: false,
+    tag: null,
+    tagsAt: null,
+    htmlUrl: 'https://www.npmjs.com/package/' + pkg,
+    kind: '插件',
+    releaseName: null,
+    releaseUrl: null,
+    notes: '',
+  };
+  const cached = ghCache[key];
+  if (cached && Date.now() - (cached.at || 0) < GH_TTL_MS) {
+    Object.assign(row, cached.row, { wkey: key });
+    return row;
+  }
+  const meta = await getJsonQuiet('https://registry.npmjs.org/' + encodeURIComponent(pkg).replace('%2F', '/'));
+  if (!meta.ok) {
+    if (meta.status === 404) {
+      row.missing = true;
+      row.kind = '查不到';
+    } else if (meta.status === 403 || meta.status === 429) {
+      if (note) note.rateLimited = true;
+    }
+    ghCache[key] = { at: Date.now(), row: Object.assign({}, row) };
+    return row;
+  }
+  const d = meta.data || {};
+  const latest = String((d['dist-tags'] && d['dist-tags'].latest) || '');
+  row.version = latest;
+  row.tag = latest ? 'v' + latest : null;
+  row.tagsAt = (d.time && (d.time[latest] || d.time.modified)) || null;
+  row.pushedAt = (d.time && d.time.modified) || null;
+  row.desc = String(d.description || '').slice(0, 200);
+  const repo = repoOfMeta(d);
+  if (repo) {
+    row.repo = repo;
+    const rel = await getJsonQuiet('https://api.github.com/repos/' + repo + '/releases/latest');
+    if (rel.ok && rel.data) {
+      row.releaseName = String(rel.data.name || '').slice(0, 120) || null;
+      row.releaseUrl = rel.data.html_url || null;
+      row.notes = trimNotes(rel.data.body);
+      if (rel.data.published_at) row.tagsAt = rel.data.published_at;
+    } else if (rel.status === 403 || rel.status === 429) {
+      if (note) note.rateLimited = true;
+    }
+  }
+  row.kind = row.missing ? '查不到' : classifyRepo({ topics: row.topics, desc: row.desc, name: pkg, tag: '插件' });
+  ghCache[key] = { at: Date.now(), row: Object.assign({}, row) };
+  return row;
+}
+
+/** 关注列表里每条的增量变化。release 的变化由已读基线那条线单独报（带 release 正文），这里不重复。*/
 function watchedChanges(cur, old) {
   const out = [];
   if (!old) return out;
-  if (cur.tag && cur.tag !== old.tag) out.push({ kind: 'release', text: '新 release ' + cur.tag + (old.tag ? '（上一个是 ' + old.tag + '）' : ''), at: cur.tagsAt });
   if (cur.pushedAt && old.pushedAt && Date.parse(cur.pushedAt) > Date.parse(old.pushedAt)) out.push({ kind: 'commit', text: '仓库有新提交', at: cur.pushedAt });
   if (cur.archived && !old.archived) out.push({ kind: 'archived', text: '仓库已归档（作者停止维护）', at: null });
   if (cur.missing && !old.missing) out.push({ kind: 'gone', text: '仓库查不到（可能删库或转私有）', at: null });
@@ -1072,7 +1233,7 @@ function watchedChanges(cur, old) {
   return out;
 }
 
-/** POST /api/daily-consult.watch.edit  {action:'add'|'remove', repo:'owner/repo'} */
+/** POST /api/daily-consult.watch.edit  {action:'add'|'remove', repo:'owner/repo 或 npm 包名'} */
 async function handleWatchEdit(request) {
   let body = {};
   try {
@@ -1081,25 +1242,32 @@ async function handleWatchEdit(request) {
     return jsonResponse({ ok: false, error: '请求体不是 JSON' }, 400);
   }
   const action = body && body.action;
-  const m = String((body && body.repo) || '').trim().match(/^(?:https?:\/\/github\.com\/)?([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/?#].*)?$/i);
-  if (!m) return jsonResponse({ ok: false, error: '请填 owner/repo 或 GitHub 链接' }, 400);
-  const fullName = m[1] + '/' + m[2];
+  const ref = parseWatchInput(body && body.repo);
+  if (!ref) return jsonResponse({ ok: false, error: '请填 owner/repo、GitHub 链接，或 npm 包名' }, 400);
+  const key = watchKeyOf(ref);
   const store = readWatchStore();
   const list = Array.isArray(store.watched) ? store.watched : [];
   if (action === 'add') {
-    if (list.some((w) => String(w.repo).toLowerCase() === fullName.toLowerCase())) {
+    if (list.some((w) => watchKeyOf(w) === key)) {
       return jsonResponse({ ok: true, already: true, watched: list });
     }
-    if (list.length >= 30) return jsonResponse({ ok: false, error: '最多关注 30 个仓库' }, 400);
-    list.push({ repo: fullName, addedAt: Date.now() });
-    if (store.gh) delete store.gh[fullName];
-    if (store.gh) delete store.gh['rel:' + fullName];
+    if (list.length >= 30) return jsonResponse({ ok: false, error: '最多关注 30 个' }, 400);
+    list.push({ repo: ref.repo || '', npm: ref.npm || '', addedAt: Date.now() });
+    if (store.gh) {
+      if (ref.repo) {
+        delete store.gh[ref.repo];
+        delete store.gh['rel:' + ref.repo];
+      }
+      delete store.gh[key];
+    }
+    if (store.watchedSeen) delete store.watchedSeen[key];
     store.watchedAt = 0;
   } else if (action === 'remove') {
-    const next = list.filter((w) => String(w.repo).toLowerCase() !== fullName.toLowerCase());
+    const next = list.filter((w) => watchKeyOf(w) !== key);
     if (next.length === list.length) return jsonResponse({ ok: false, error: '不在关注列表里' }, 404);
     store.watched = next;
-    if (store.watchedSeen) delete store.watchedSeen[fullName];
+    if (store.watchedSeen) delete store.watchedSeen[key];
+    if (store.acked) delete store.acked[key];
     store.watchedAt = 0;
     writeWatchStore(store);
     return jsonResponse({ ok: true, watched: next });
@@ -1129,6 +1297,8 @@ async function handleWatch(request) {
 
   if (!current) {
     const list = listInstalledPlugins();
+    /* ?force=1 时把已装插件的 release 缓存也清掉，否则看到的还是 6 小时前的更新日志 */
+    if (q.force) for (const p of list) if (p.repo) delete ghCache['rel:' + p.repo];
     const rows = [];
     for (let i = 0; i < list.length; i += 6) {
       const batch = list.slice(i, i + 6);
@@ -1150,17 +1320,27 @@ async function handleWatch(request) {
     store.checkedAt = checkedAt;
   }
 
-  /* 关注的仓库（软件 / skill / 插件都行）*/
+  /* 关注的仓库 / npm 包（软件 / skill / 插件都行）*/
   const watchedList = Array.isArray(store.watched) ? store.watched : [];
   const freshW = store.watchedAt && Date.now() - store.watchedAt < WATCH_TTL_MS;
   let watched = freshW && !q.force && Array.isArray(store.watchedItems) ? store.watchedItems : null;
+  /* 0.3.x 存下来的旧快照没有 wkey，认不出来就整份重探一次 */
+  if (watched && watched.some((r) => r && !r.wkey)) watched = null;
   if (!watched) {
+    /* ?force=1 是「现在就去看看有没有新版」：把 release / 包的缓存一起清掉，否则还是 6 小时前的快照 */
+    if (q.force) {
+      for (const w of watchedList) {
+        const k = watchKeyOf(w);
+        if (k) delete ghCache[k];
+        if (w && w.repo) delete ghCache['rel:' + w.repo];
+      }
+    }
     const rows = [];
     for (let i = 0; i < watchedList.length; i += 4) {
       const batch = watchedList.slice(i, i + 4);
-      rows.push(...(await Promise.all(batch.map((w) => probeWatched(w.repo, ghCache, note)))));
+      rows.push(...(await Promise.all(batch.map((w) => probeWatched(w, ghCache, note)))));
     }
-    watched = rows.filter((r) => r && r.repo);
+    watched = rows.filter((r) => r && r.wkey);
     store.watchedItems = watched;
     store.watchedAt = Date.now();
   }
@@ -1194,18 +1374,48 @@ async function handleWatch(request) {
   const wseen = store.watchedSeen || null;
   if (!wseen) {
     store.watchedSeen = {};
-    for (const r of watched) store.watchedSeen[r.repo] = r;
+    for (const r of watched) store.watchedSeen[r.wkey] = r;
   } else {
     for (const r of watched) {
-      const old = wseen[r.repo];
+      const old = wseen[r.wkey];
       const list2 = watchedChanges(r, old);
       if (!old) list2.push({ kind: 'new', text: '新加入关注', at: null });
-      for (const c of list2) changes.push(Object.assign({ name: r.repo, watched: true, repo: r.repo, kindLabel: r.kind, desc: r.desc || null }, c));
+      for (const c of list2) changes.push(Object.assign({ name: r.repo || r.npm, watched: true, repo: r.repo, npm: r.npm, wkey: r.wkey, kindLabel: r.kind, desc: r.desc || null }, c));
     }
     if (q.ack) {
-      for (const r of watched) store.watchedSeen[r.repo] = r;
+      for (const r of watched) store.watchedSeen[r.wkey] = r;
     }
   }
+
+  /* 「有新版本了吗」：跟上次点过「已读」的那个 tag 比。
+     第一次见到这条关注时把当前 tag 记成基线，不报更新——否则刚关注就满屏「有新版本」。*/
+  const acked = store.acked && typeof store.acked === 'object' ? store.acked : {};
+  let ackedDirty = false;
+  for (const r of watched) {
+    if (!Object.prototype.hasOwnProperty.call(acked, r.wkey)) {
+      acked[r.wkey] = r.tag || '';
+      ackedDirty = true;
+    }
+    r.ackedTag = acked[r.wkey] || '';
+    r.hasUpdate = !!(r.tag && r.ackedTag !== r.tag);
+  }
+  if (ackedDirty) store.acked = acked;
+  const updates = watched
+    .filter((r) => r && r.hasUpdate)
+    .map((r) => ({
+      key: r.wkey,
+      repo: r.repo || '',
+      npm: r.npm || '',
+      kind: r.kind,
+      tag: r.tag,
+      prev: r.ackedTag || null,
+      title: r.releaseName || r.tag,
+      notes: r.notes || '',
+      url: r.releaseUrl || r.htmlUrl || '',
+      at: r.tagsAt || null,
+      desc: r.desc || '',
+      stars: r.stars == null ? null : r.stars,
+    }));
   writeWatchStore(store);
 
   const items = Object.keys(current)
@@ -1217,18 +1427,142 @@ async function handleWatch(request) {
       return String(a.name).localeCompare(String(b.name));
     });
 
+  /* 「我安装的」：是否落后于 npm 最新版，跟关注项同一条已读基线
+     （key 都是 npm:包名，所以关注同一个包时点一次「已读」两边都安静）。*/
+  let installedUnread = 0;
+  let installedOutdated = 0;
+  for (const it of items) {
+    it.key = 'npm:' + String(it.name).toLowerCase();
+    it.npmUrl = 'https://www.npmjs.com/package/' + it.name;
+    it.hasUpdate = !!(it.latest && versionCmp(it.latest, it.version) > 0);
+    it.ackedTag = acked[it.key] || '';
+    it.unread = it.hasUpdate && it.ackedTag !== (it.tag || it.latest);
+    if (it.hasUpdate) installedOutdated++;
+    if (it.unread) installedUnread++;
+  }
+
   return jsonResponse({
     ok: true,
     rateLimited: !!store.rateLimited,
-    hasToken: !!(process.env.GITHUB_TOKEN || process.env.DSH_GITHUB_TOKEN || process.env.GH_TOKEN),
+    hasToken: ghHasToken(),
     profileDir: resolveProfileDir() || '',
     checkedAt,
     ttlMs: WATCH_TTL_MS,
     baseline,
     changes,
-    items,
     watched,
+    updates,
+    unread: updates.length,
+    installed: {
+      items,
+      total: items.length,
+      outdated: installedOutdated,
+      unread: installedUnread,
+    },
+    installedUnread,
   });
+}
+
+/** POST /api/daily-consult.watch.ack  {key:'gh:owner/repo'|'npm:pkg', tag:'v1.2.3'} */
+async function handleWatchAck(request) {
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: '请求体不是 JSON' }, 400);
+  }
+  const key = String((body && body.key) || '').trim().slice(0, 160);
+  const tag = String((body && body.tag) || '').trim().slice(0, 80);
+  if (!key) return jsonResponse({ ok: false, error: '缺少 key' }, 400);
+  const store = readWatchStore();
+  const acked = store.acked && typeof store.acked === 'object' ? store.acked : {};
+  acked[key] = tag;
+  store.acked = acked;
+  writeWatchStore(store);
+  return jsonResponse({ ok: true, key, acked: tag });
+}
+
+/** 取纯文本（CHANGELOG.md 这类），失败给状态码不抛。*/
+async function getTextQuiet(url) {
+  try {
+    const res = await fetch(url, { headers: { 'user-agent': 'dsh-daily-push', accept: 'text/plain' } });
+    if (!res.ok) return { ok: false, status: res.status };
+    return { ok: true, text: await res.text() };
+  } catch (err) {
+    return { ok: false, status: 0, error: String((err && err.message) || err) };
+  }
+}
+
+/**
+ * GET /api/daily-consult.watch.log?repo=owner/repo[&pkg=包名]
+ * 更新日志：优先最近 5 个 release 的正文；一个 release 都没有就退回仓库根上的 CHANGELOG.md。
+ */
+async function handleWatchLog(request) {
+  let repo = '';
+  let pkg = '';
+  try {
+    const u = new URL(request && request.url ? request.url : WATCH_LOG_PATH, 'http://127.0.0.1');
+    repo = parseRepoRef(u.searchParams.get('repo')) || '';
+    pkg = String(u.searchParams.get('pkg') || '').trim().slice(0, 120);
+  } catch {
+    /* 下面统一报错 */
+  }
+  if (!repo && !pkg) return jsonResponse({ ok: false, error: '请给 repo 或 pkg' }, 400);
+  const cacheKey = repo || 'npm:' + pkg.toLowerCase();
+  const hit = watchLogCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < WATCH_LOG_TTL_MS) return jsonResponse(hit.payload);
+
+  const notes = [];
+  let error = null;
+  if (repo) {
+    const rel = await getJsonQuiet('https://api.github.com/repos/' + repo + '/releases?per_page=5');
+    if (rel.ok && Array.isArray(rel.data)) {
+      for (const r of rel.data.slice(0, 5)) {
+        notes.push({
+          tag: r.tag_name || '',
+          name: String(r.name || '').slice(0, 120),
+          notes: trimNotes(r.body, 4000),
+          at: r.published_at || null,
+          url: r.html_url || '',
+          prerelease: !!r.prerelease,
+        });
+      }
+    } else {
+      error = rel.status === 403 || rel.status === 429 ? 'rate_limited' : 'http_' + rel.status;
+    }
+  }
+  let text = '';
+  let fallback = notes.length ? 'releases' : '';
+  if (!notes.length) {
+    if (repo) {
+      const raw = await getTextQuiet('https://raw.githubusercontent.com/' + repo + '/HEAD/CHANGELOG.md');
+      if (raw.ok && raw.text) {
+        text = trimNotes(raw.text, 6000);
+        fallback = 'changelog';
+      }
+    } else {
+      /* 只在 npm 上的包：没有 release 也没有 CHANGELOG 可拉，把包页面的 readme 当说明返回 */
+      const meta = await getJsonQuiet('https://registry.npmjs.org/' + encodeURIComponent(pkg).replace('%2F', '/'));
+      if (meta.ok && meta.data && meta.data.readme) {
+        text = trimNotes(meta.data.readme, 4000);
+        fallback = 'readme';
+      }
+      repo = repoOfMeta(meta.ok ? meta.data : null) || '';
+    }
+  }
+  const payload = {
+    ok: true,
+    repo,
+    pkg,
+    notes,
+    text,
+    fallback,
+    at: Date.now(),
+    error: notes.length || text ? null : error || 'no_notes',
+  };
+  if (watchLogCache.size > 60) watchLogCache.clear();
+  watchLogCache.set(cacheKey, { at: Date.now(), payload });
+  return jsonResponse(payload);
 }
 
 /**
@@ -1266,10 +1600,8 @@ const SEARCH_TTL_MS = 10 * 60 * 1000;
 const SEARCH_CACHE_MAX = 60;
 const searchCache = new Map();
 
-/** 只留能进 GitHub 查询的英文词，最多 3 个。
- *  两个实测结论：① GitHub 不认括号分组，`(a OR b) topic:x` 会被拆开，所以不加括号；
- *  ② OR 的词越多越不准——6 个词时"书"的搜索结果会被 mobile 插件占满，3 个词时全是书。*/
-function buildSearchQuery(terms) {
+/** 只留能进 GitHub 查询的英文词，最多 3 个。 */
+function pickSearchWords(terms) {
   const picked = [];
   for (const t of terms || []) {
     const w = String(t || '').trim().toLowerCase();
@@ -1278,7 +1610,23 @@ function buildSearchQuery(terms) {
     picked.push(w);
     if (picked.length >= 3) break;
   }
+  return picked;
+}
+
+/** 拼 GitHub 搜索串。三种拼法各有原因：
+ *  ① 插件模式（scope=plugin）用 OR + topic:dsh-plugin：词汇靠翻译扩出来，OR 才有召回；
+ *     GitHub 不认括号分组（`(a OR b) topic:x` 会被拆开），所以不加括号。
+ *  ② 全站模式（scope=all）不带 topic，默认用空格 AND：GitHub 的裸词默认 AND，
+ *     而 OR 在几千万个仓库里等于没筛——"auto" 一个词就能拉回几万条。
+ *  ③ 全站 AND 一条都没搜到时退回 OR（or=true）：翻译出来的同义词经常互不相交。*/
+function buildSearchQuery(words, opts) {
+  const o = opts || {};
+  const picked = words || [];
   if (!picked.length) return '';
+  if (o.scope === 'all') {
+    const body = o.or ? picked.join(' OR ') : picked.slice(0, 2).join(' ');
+    return body + ' fork:false';
+  }
   return picked.join(' OR ') + ' topic:dsh-plugin fork:false';
 }
 
@@ -1316,39 +1664,66 @@ async function handleSearch(request) {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const q = buildSearchQuery(terms);
+  /* scope=all：搜整个 GitHub（插件、软件、随便什么仓库）；默认只搜插件目录 */
+  const scope =
+    String(u.searchParams.get('scope') || '') === 'all' || String(u.searchParams.get('all') || '') === '1'
+      ? 'all'
+      : 'plugin';
+  const words = pickSearchWords(terms);
+  let q = buildSearchQuery(words, { scope });
   if (!q) return jsonResponse({ ok: false, error: 'no_terms', q: '' });
 
-  const key = rawQ.toLowerCase() + '|' + q;
-  const cached = searchCacheGet(key);
+  const lookupKey = rawQ.toLowerCase() + '|' + scope + '|' + q;
+  const cached = searchCacheGet(lookupKey);
   if (cached) return jsonResponse(Object.assign({}, cached.payload, { cached: true, ok: true }));
 
-  memLog('search ' + q);
-  const url =
-    'https://api.github.com/search/repositories?q=' + encodeURIComponent(q) + '&per_page=30';
-  let res;
-  try {
-    res = await fetch(url, { headers: ghHeaders() });
-  } catch (err) {
-    return jsonResponse({ ok: false, error: 'network', detail: String((err && err.message) || err) });
-  }
-  const remain = parseInt(res.headers.get('x-ratelimit-remaining') || '', 10);
-  const reset = parseInt(res.headers.get('x-ratelimit-reset') || '', 10);
-  const rate = {
-    remaining: Number.isFinite(remain) ? remain : null,
-    resetAt: Number.isFinite(reset) ? reset * 1000 : null,
-    hasToken: ghHasToken(),
+  /* 一次 GitHub 搜索：把「成功 / 限流 / 网络」揉成同一个形状，全站模式要连打两次 */
+  const runSearch = async (query) => {
+    memLog('search ' + scope + ' ' + query);
+    const url =
+      'https://api.github.com/search/repositories?q=' + encodeURIComponent(query) + '&per_page=30';
+    let res;
+    try {
+      res = await fetch(url, { headers: ghHeaders() });
+    } catch (err) {
+      return { error: 'network', detail: String((err && err.message) || err) };
+    }
+    const remain = parseInt(res.headers.get('x-ratelimit-remaining') || '', 10);
+    const reset = parseInt(res.headers.get('x-ratelimit-reset') || '', 10);
+    const rate = {
+      remaining: Number.isFinite(remain) ? remain : null,
+      resetAt: Number.isFinite(reset) ? reset * 1000 : null,
+      hasToken: ghHasToken(),
+    };
+    if (!res.ok) {
+      return { error: res.status === 403 || res.status === 429 ? 'rate_limited' : 'http_' + res.status, rate };
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch (err) {
+      return { error: 'bad_json', rate };
+    }
+    return { data, rate };
   };
-  if (!res.ok) {
-    const why = res.status === 403 || res.status === 429 ? 'rate_limited' : 'http_' + res.status;
-    return jsonResponse({ ok: false, error: why, rate, q });
+
+  let hit = await runSearch(q);
+  /* 全站模式：AND 一条没有就退回 OR 再打一次（词是翻译出来的，同义词常常凑不到同一个仓库上） */
+  if (scope === 'all' && hit.data && (hit.data.total_count || 0) === 0 && words.length > 1) {
+    const q2 = buildSearchQuery(words, { scope: 'all', or: true });
+    if (q2 && q2 !== q) {
+      const again = await runSearch(q2);
+      if (again.data && (again.data.total_count || 0) > 0) {
+        hit = again;
+        q = q2;
+      }
+    }
   }
-  let data;
-  try {
-    data = await res.json();
-  } catch (err) {
-    return jsonResponse({ ok: false, error: 'bad_json', rate, q });
+  if (hit.error) {
+    return jsonResponse({ ok: false, error: hit.error, detail: hit.detail, rate: hit.rate || null, q });
   }
+  const data = hit.data;
+  const rate = hit.rate;
   const items = (data.items || []).map((it) => ({
     fullName: it.full_name,
     url: it.html_url,
@@ -1364,12 +1739,13 @@ async function handleSearch(request) {
   const payload = {
     ok: true,
     q,
+    scope,
     total: data.total_count || items.length,
     items,
     rate,
     fetchedAt: Date.now(),
   };
-  searchCachePut(key, payload);
+  searchCachePut(rawQ.toLowerCase() + '|' + scope + '|' + q, payload);
   return jsonResponse(payload);
 }
 
@@ -3280,12 +3656,34 @@ export function apply(ctx) {
     host.effect(
       () =>
         host.connection.fetch.register({
-          path: '/api/daily-consult.watch.edit',
+          path: WATCH_EDIT_PATH,
           methods: ['POST'],
           requestBody: 'buffered',
           fetch: (request) => handleWatchEdit(request),
         }),
       'dsh-daily-push: watch edit',
+    );
+
+    host.effect(
+      () =>
+        host.connection.fetch.register({
+          path: WATCH_ACK_PATH,
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: (request) => handleWatchAck(request),
+        }),
+      'dsh-daily-push: watch ack',
+    );
+
+    host.effect(
+      () =>
+        host.connection.fetch.register({
+          path: WATCH_LOG_PATH,
+          methods: ['GET'],
+          requestBody: 'buffered',
+          fetch: (request) => handleWatchLog(request),
+        }),
+      'dsh-daily-push: watch changelog',
     );
 
     host.effect(
